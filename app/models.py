@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StrictInt, field_validator
 
 MAX_BATCH = 64
+MAX_INTAKE_ITEMS = 64
+MAX_BOXES_PER_IMAGE = 200
 
 
 class BoxIn(BaseModel):
@@ -34,6 +36,58 @@ class CorrectionRequest(BaseModel):
     correction_id: Annotated[str, Field(min_length=1, max_length=128)]
     expected_rev: Annotated[int, Field(ge=0)]
     updates: Annotated[list[SampleUpdate], Field(min_length=1, max_length=MAX_BATCH)]
+
+
+class IntakeBoxIn(BaseModel):
+    """Box inside an intake ``items`` payload.
+
+    Coordinates are strict ints; the label is kept as a plain string so that
+    blank/over-long labels are reported by the intake validator together with
+    geometric bounds errors (uniform ``invalid_annotation`` envelope).
+    """
+
+    label: Annotated[str, Field(min_length=1, max_length=64)]
+    x1: StrictInt
+    y1: StrictInt
+    x2: StrictInt
+    y2: StrictInt
+
+
+class IntakeItemSpec(BaseModel):
+    """Per-image annotation payload inside the ``items`` JSON form field."""
+
+    boxes: list[IntakeBoxIn] = Field(default_factory=list, max_length=MAX_BOXES_PER_IMAGE)
+
+
+class IntakeSampleOut(BaseModel):
+    index: int
+    sample_no: int
+    file: str
+    width: int
+    height: int
+    sha256: str
+    box_count: int
+
+
+class BatchIntakeOut(BaseModel):
+    batch_no: str
+    replayed: bool
+    item_count: int
+    samples: list[IntakeSampleOut]
+    catalogue_sample_count: int
+    annotation_revision: int
+
+
+class BatchRecordOut(BaseModel):
+    batch_no: str
+    fingerprint: str
+    item_count: int
+    created_at: str
+    samples: list[IntakeSampleOut]
+
+
+class BatchListOut(BaseModel):
+    batches: list[BatchRecordOut]
 
 
 class BatchRequest(BaseModel):
@@ -145,4 +199,5 @@ class HealthOut(BaseModel):
     status: Literal["ok"]
     samples: int
     rounds: int
+    batches: int = 0
     annotation_revision: int

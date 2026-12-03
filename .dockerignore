@@ -1,0 +1,24 @@
+# Python / caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Runtime data (the Compose named volume mounts /app/data)
+data/*
+!data/.gitkeep
+
+# VCS and editor noise
+.git/
+.gitignore
+*.md
+!README.md
+
+# Test / helper scripts are not needed inside the runtime image
+tests/
+scripts/
+
+# OS files
+.DS_Store

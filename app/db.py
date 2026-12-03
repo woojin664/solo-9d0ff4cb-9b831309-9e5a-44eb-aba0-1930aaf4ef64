@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -16,7 +17,8 @@ CREATE TABLE IF NOT EXISTS samples (
     filename    TEXT NOT NULL UNIQUE,
     width       INTEGER NOT NULL,
     height      INTEGER NOT NULL,
-    sha256      TEXT NOT NULL
+    sha256      TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'builtin'
 );
 
 CREATE TABLE IF NOT EXISTS sample_annotations (
@@ -75,6 +77,44 @@ CREATE TABLE IF NOT EXISTS round_annotations (
 
 CREATE INDEX IF NOT EXISTS idx_round_annotations_round_sample
     ON round_annotations(round_id, sample_no);
+
+-- Frozen sample RANGE (identity + image metadata) at round open time.  A round
+-- only ever serves the samples that existed when it was opened; batches
+-- ingested later are invisible to it even after a restart.
+CREATE TABLE IF NOT EXISTS round_samples (
+    round_id    INTEGER NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+    sample_no   INTEGER NOT NULL,
+    filename    TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'builtin',
+    width       INTEGER NOT NULL,
+    height      INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    PRIMARY KEY (round_id, sample_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_round_samples_round ON round_samples(round_id);
+
+-- Production-line batch intake records.  batch_no is the idempotency key:
+-- an identical content fingerprint replays the original sample numbers;
+-- the same batch_no with a different fingerprint is a conflict.
+CREATE TABLE IF NOT EXISTS batches (
+    batch_no     TEXT PRIMARY KEY,
+    fingerprint  TEXT NOT NULL,
+    item_count   INTEGER NOT NULL,
+    sample_nos   TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS batch_items (
+    batch_no      TEXT NOT NULL REFERENCES batches(batch_no) ON DELETE CASCADE,
+    position      INTEGER NOT NULL,
+    sample_no     INTEGER NOT NULL REFERENCES samples(sample_no),
+    image_sha256  TEXT NOT NULL,
+    box_count     INTEGER NOT NULL,
+    PRIMARY KEY (batch_no, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_items_sample ON batch_items(sample_no);
 """
 
 # Annotations above this magnitude (in pixels) are rejected as nonsense; the
@@ -108,6 +148,15 @@ class Store:
         self.db_path = str(db_path)
         self._schema_lock = threading.Lock()
 
+    @property
+    def data_dir(self) -> Path:
+        return Path(self.db_path).resolve().parent
+
+    @property
+    def ingested_dir(self) -> Path:
+        """Persistent directory for batch-ingested PNGs (inside the data volume)."""
+        return self.data_dir / "ingested"
+
     # -- connection helpers -------------------------------------------------
 
     @contextmanager
@@ -123,10 +172,45 @@ class Store:
 
     def init(self) -> None:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.ingested_dir.mkdir(parents=True, exist_ok=True)
         with self._schema_lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Upgrade databases created by earlier releases.
+
+        * ``samples.source`` distinguishes baked-in images (``builtin`` under
+          ``PLATE_SAMPLES_DIR``) from batch-ingested images (``ingested`` under
+          the data directory).
+        * ``round_samples`` backfills every pre-upgrade round with the catalogue
+          that exists at upgrade time, so old rounds keep serving exactly the
+          samples they had when opened (the intake feature did not exist yet).
+        """
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(samples)")}
+        if "source" not in columns:
+            conn.execute(
+                "ALTER TABLE samples ADD COLUMN source TEXT NOT NULL DEFAULT 'builtin'"
+            )
+        for round_row in conn.execute("SELECT id FROM rounds").fetchall():
+            round_id = int(round_row["id"])
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM round_samples WHERE round_id = ?",
+                (round_id,),
+            ).fetchone()["n"]
+            if int(count) == 0:
+                conn.execute(
+                    """
+                    INSERT INTO round_samples
+                        (round_id, sample_no, filename, source, width, height, sha256)
+                    SELECT ?, sample_no, filename, source, width, height, sha256
+                    FROM samples
+                    """,
+                    (round_id,),
+                )
 
     # -- catalogue ----------------------------------------------------------
 
@@ -253,6 +337,17 @@ class Store:
                     """,
                     (round_id,),
                 )
+                # Freeze the full visible sample RANGE with image metadata.
+                # Later batch intake only adds rows; this round never sees them.
+                conn.execute(
+                    """
+                    INSERT INTO round_samples
+                        (round_id, sample_no, filename, source, width, height, sha256)
+                    SELECT ?, sample_no, filename, source, width, height, sha256
+                    FROM samples
+                    """,
+                    (round_id,),
+                )
                 conn.execute("COMMIT")
             except ConflictError:
                 raise
@@ -311,6 +406,33 @@ class Store:
                 (round_id, sample_no),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # -- frozen round sample range ------------------------------------------
+
+    def list_round_samples(self, round_id: int) -> list[dict[str, Any]]:
+        """The exact sample set (with image metadata) frozen at round open."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT sample_no, filename, source, width, height, sha256
+                FROM round_samples WHERE round_id = ? ORDER BY sample_no
+                """,
+                (round_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_round_sample(
+        self, round_id: int, sample_no: int
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT sample_no, filename, source, width, height, sha256
+                FROM round_samples WHERE round_id = ? AND sample_no = ?
+                """,
+                (round_id, sample_no),
+            ).fetchone()
+        return dict(row) if row else None
 
     # -- corrections --------------------------------------------------------
 
@@ -454,6 +576,236 @@ class Store:
             ),
         )
         return new_rev, result, False
+
+    # -- batch intake -------------------------------------------------------
+
+    def commit_intake(
+        self,
+        batch_no: str,
+        fingerprint: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Atomically publish one fully validated batch.
+
+        ``items`` is a list of ``{"data": bytes, "sha256", "width", "height",
+        "boxes": [...]}`` in upload order.  Validation already happened in
+        :mod:`app.intake`; this allocates sample numbers, publishes the PNG
+        files (temp file + atomic rename inside the data directory) and writes
+        the catalogue / batch rows in one ``BEGIN IMMEDIATE`` transaction.
+
+        A known ``batch_no`` with the same fingerprint replays the original
+        numbers (``replayed=True``); the same batch number with a different
+        fingerprint raises :class:`ConflictError`.  Any failure rolls the DB
+        back and removes files published by this attempt, so a rejected batch
+        leaves the catalogue directory as it was.
+        """
+        ingested = self.ingested_dir
+        ingested.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            published: list[Path] = []
+            try:
+                existing = conn.execute(
+                    "SELECT fingerprint FROM batches WHERE batch_no = ?",
+                    (batch_no,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["fingerprint"] != fingerprint:
+                        raise ConflictError(
+                            f"batch {batch_no!r} already exists with different content"
+                        )
+                    replay_samples = self._batch_sample_rows(conn, batch_no)
+                    conn.execute("COMMIT")
+                    return {
+                        "replayed": True,
+                        "batch_no": batch_no,
+                        "samples": replay_samples,
+                    }
+
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(sample_no), 0) AS m FROM samples"
+                ).fetchone()
+                next_no = int(max_row["m"]) + 1
+                assigned = list(range(next_no, next_no + len(items)))
+
+                # Parent batch row first so batch_items satisfies its FK.
+                conn.execute(
+                    """
+                    INSERT INTO batches(batch_no, fingerprint, item_count, sample_nos)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (batch_no, fingerprint, len(items), json.dumps(assigned)),
+                )
+
+                out_samples: list[dict[str, Any]] = []
+                for position, (item, sample_no) in enumerate(zip(items, assigned)):
+                    filename = f"sample_{sample_no:06d}.png"
+                    final_path = ingested / filename
+                    tmp_path = ingested / (
+                        f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    )
+                    try:
+                        tmp_path.write_bytes(item["data"])
+                        os.replace(tmp_path, final_path)
+                    except Exception:
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                        raise
+                    published.append(final_path)
+
+                    conn.execute(
+                        """
+                        INSERT INTO samples(
+                            sample_no, filename, width, height, sha256, source
+                        ) VALUES (?, ?, ?, ?, ?, 'ingested')
+                        """,
+                        (
+                            sample_no,
+                            filename,
+                            int(item["width"]),
+                            int(item["height"]),
+                            item["sha256"],
+                        ),
+                    )
+                    conn.executemany(
+                        """
+                        INSERT INTO sample_annotations
+                            (sample_no, label, x1, y1, x2, y2, revision)
+                        VALUES (?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        [
+                            (
+                                sample_no,
+                                b["label"],
+                                int(b["x1"]),
+                                int(b["y1"]),
+                                int(b["x2"]),
+                                int(b["y2"]),
+                            )
+                            for b in item["boxes"]
+                        ],
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO batch_items(
+                            batch_no, position, sample_no, image_sha256, box_count
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            batch_no,
+                            position,
+                            sample_no,
+                            item["sha256"],
+                            len(item["boxes"]),
+                        ),
+                    )
+                    out_samples.append(
+                        {
+                            "index": position,
+                            "sample_no": sample_no,
+                            "file": filename,
+                            "width": int(item["width"]),
+                            "height": int(item["height"]),
+                            "sha256": item["sha256"],
+                            "box_count": len(item["boxes"]),
+                        }
+                    )
+
+                conn.execute("COMMIT")
+                return {
+                    "replayed": False,
+                    "batch_no": batch_no,
+                    "samples": out_samples,
+                }
+            except ConflictError:
+                self._rollback_quiet(conn)
+                self._remove_files(published)
+                raise
+            except Exception:
+                self._rollback_quiet(conn)
+                self._remove_files(published)
+                raise
+
+    @staticmethod
+    def _rollback_quiet(conn: sqlite3.Connection) -> None:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
+    def _remove_files(paths: list[Path]) -> None:
+        for path in paths:
+            try:
+                Path(path).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    @staticmethod
+    def _batch_sample_rows(
+        conn: sqlite3.Connection, batch_no: str
+    ) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT bi.position      AS position,
+                   bi.sample_no     AS sample_no,
+                   bi.image_sha256  AS image_sha256,
+                   bi.box_count     AS box_count,
+                   s.filename       AS filename,
+                   s.width          AS width,
+                   s.height         AS height
+            FROM batch_items AS bi
+            JOIN samples AS s ON s.sample_no = bi.sample_no
+            WHERE bi.batch_no = ?
+            ORDER BY bi.position
+            """,
+            (batch_no,),
+        ).fetchall()
+        return [
+            {
+                "index": int(r["position"]),
+                "sample_no": int(r["sample_no"]),
+                "file": r["filename"],
+                "width": int(r["width"]),
+                "height": int(r["height"]),
+                "sha256": r["image_sha256"],
+                "box_count": int(r["box_count"]),
+            }
+            for r in rows
+        ]
+
+    def get_batch(self, batch_no: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM batches WHERE batch_no = ?", (batch_no,)
+            ).fetchone()
+            if row is None:
+                return None
+            samples = self._batch_sample_rows(conn, batch_no)
+            return {
+                "batch_no": row["batch_no"],
+                "fingerprint": row["fingerprint"],
+                "item_count": int(row["item_count"]),
+                "created_at": row["created_at"],
+                "samples": samples,
+            }
+
+    def list_batches(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT batch_no FROM batches ORDER BY rowid"
+            ).fetchall()
+            return [
+                {
+                    "batch_no": r["batch_no"],
+                    **(self.get_batch(r["batch_no"]) or {}),
+                }
+                for r in rows
+            ]
 
 
 def _canonical(updates: list[dict[str, Any]]) -> str:
